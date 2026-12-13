@@ -630,7 +630,6 @@ extension ChatViewModel: ChatMediaTransferContext {
         return matches.count == 1 ? matches.first : nil
     }
 
-    @discardableResult
     private func addLinkedNostrAliases(
         resolvedNoiseKey: Data?,
         fingerprint: String?,
