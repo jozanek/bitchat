@@ -303,6 +303,26 @@ final class ChatPeerIdentityCoordinator {
         )
     }
 
+    /// Identity and retention lookups share the same fallback order for offline mesh peers.
+    func offlineNoiseKey(forShortAlias peerID: PeerID) -> Data? {
+        guard let context, peerID.prefix == .empty, peerID.isShort else { return nil }
+        return validNoiseKey(context.favoriteRelationship(forPeerID: peerID)?.peerNoisePublicKey)
+            ?? validNoiseKey(context.nostrRoute(forPeerID: peerID)?.peerNoisePublicKey)
+            ?? validNoiseKey(context.knownOfflineNoiseKey(forShortPeerID: peerID))
+    }
+
+    /// A truncated account ID must not take over a location DM or another public key.
+    func validatedAccountAlias(forNostrHex hex: String) -> PeerID? {
+        guard let context else { return nil }
+        let candidate = PeerID(nostr_: hex)
+        guard context.geohashForGeoDM(candidate) == nil else { return nil }
+        if let mapped = context.nostrKeyMapping[candidate],
+           FavoritesPersistenceService.nostrPubkeyHex(from: mapped) != hex {
+            return nil
+        }
+        return candidate
+    }
+
     /// Returns the authenticated aliases bound to `peerID` (unprefixed 64-hex
     /// Noise key and non-GeoDM `nostr_<16hex>` account-DM alias) so unread badge
     /// checks, conversation opening, and read-state clearing stay symmetric.
@@ -688,17 +708,7 @@ private extension ChatPeerIdentityCoordinator {
             )
         }
 
-        let validatedNostrPeerID: PeerID? = resolvedNostrHex.flatMap { nostrHex in
-            let candidate = PeerID(nostr_: nostrHex)
-            guard context.geohashForGeoDM(candidate) == nil else { return nil }
-            if let mapped = context.nostrKeyMapping[candidate],
-               FavoritesPersistenceService.nostrPubkeyHex(from: mapped) != nostrHex {
-                return nil
-            }
-            return candidate
-        }
-
-        return (resolvedNoiseKey, validatedNostrPeerID)
+        return (resolvedNoiseKey, resolvedNostrHex.flatMap(validatedAccountAlias(forNostrHex:)))
     }
 
     @MainActor
@@ -710,9 +720,7 @@ private extension ChatPeerIdentityCoordinator {
             return directNoiseKey
         }
         if unifiedPeer == nil, peerID.prefix == .empty, peerID.isShort {
-            return validNoiseKey(context.favoriteRelationship(forPeerID: peerID)?.peerNoisePublicKey)
-                ?? validNoiseKey(context.nostrRoute(forPeerID: peerID)?.peerNoisePublicKey)
-                ?? validNoiseKey(context.knownOfflineNoiseKey(forShortPeerID: peerID))
+            return offlineNoiseKey(forShortAlias: peerID)
         }
         if peerID.isGeoDM {
             return validNoiseKey(context.accountDMNoiseKey(for: peerID))

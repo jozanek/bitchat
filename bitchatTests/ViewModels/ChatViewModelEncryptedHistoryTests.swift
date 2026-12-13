@@ -1380,6 +1380,8 @@ struct ChatViewModelEncryptedHistoryTests {
             recorder.requests.removeAll()
             vm.setDisappearingTimer(.off, for: aliceAccount)
             vm.setDisappearingTimer(.ephemeral, for: aliceStable)
+            let bindingFilter = try #require(vm.ephemeralPushFilterForBridge())
+            #expect(bindingFilter.nostrPubkeys.contains(aliceNostr.publicKeyHex.lowercased()))
             vm.notifyPrivateMessage(from: "Alice", message: "unmapped account secret", peerID: aliceAccount, isCatchUp: false)
             vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceAccount)
             vm.notifyPrivateMessage(from: "Alice", message: "mapped account secret", peerID: aliceAccount, isCatchUp: false)
@@ -1594,7 +1596,36 @@ struct ChatViewModelEncryptedHistoryTests {
         vm3.clearGeoDeliveryAcksForPanic()
         #expect(vm3.pendingPushHandoffAckIDs.isEmpty)
     }
+}
 
+private actor AsyncSignalGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            if isOpen {
+                continuation.resume()
+            } else {
+                waiters.append(continuation)
+            }
+        }
+    }
+}
+
+// MARK: - Conversation retention and push snapshots
+
+extension ChatViewModelEncryptedHistoryTests {
     @Test("ephemeralPushFilterForBridge resolves Noise/Nostr aliases, isolates location GeoDMs, and fails closed on unloaded history")
     func ephemeralPushFilterResolvesAliasesIsolatesLocationGeoDMsAndFailsClosedOnUnloadedHistory() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
@@ -1648,6 +1679,20 @@ struct ChatViewModelEncryptedHistoryTests {
             #expect(filter.noiseFingerprintsAndPeerIDs.contains(aliceShort.id))
             #expect(filter.noiseFingerprintsAndPeerIDs.contains(aliceStable.id))
             #expect(filter.noiseFingerprintsAndPeerIDs.contains(aliceNoise.sha256Fingerprint()))
+
+            // The local retention decision and push filter must follow the same
+            // route, without carrying the location-only timer onto another account.
+            let aliceAccount = PeerID(nostr_: aliceNostr.publicKeyHex)
+            #expect(!vm.allowsEncryptedMediaDiskCache(for: aliceStable))
+            #expect(!vm.allowsConversationPersistence(for: aliceAccount))
+            #expect(vm.allowsConversationPersistence(for: settlePeer))
+            #expect(!vm.allowsConversationPersistence(for: geoPeer))
+            let geoNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: geoNoise, nostrPubkey: geoNostr.publicKeyHex, nickname: "Location"
+            )
+            #expect(vm.allowsEncryptedMediaDiskCache(for: PeerID(hexData: geoNoise)))
+            #expect(vm.ephemeralPushFilterForBridge() == filter)
 
             // 4. Unreadable/locked history store fails closed (`nil`) so existing sealed `ephemeralPubkeys` are not wiped.
             let lockedURL = FileManager.default.temporaryDirectory
@@ -1807,31 +1852,6 @@ struct ChatViewModelEncryptedHistoryTests {
             )
             #expect(clearedMetadata.ephemeralPubkeys.isEmpty)
             #expect(!clearedMetadata.isEphemeralSender(bobHex))
-        }
-    }
-}
-
-private actor AsyncSignalGate {
-    private var isOpen = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func signal() {
-        isOpen = true
-        let pending = waiters
-        waiters.removeAll()
-        for waiter in pending {
-            waiter.resume()
-        }
-    }
-
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { continuation in
-            if isOpen {
-                continuation.resume()
-            } else {
-                waiters.append(continuation)
-            }
         }
     }
 }
