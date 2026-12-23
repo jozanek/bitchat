@@ -190,7 +190,14 @@ enum WiFiBulkDeclineReason: UInt8, Equatable, Sendable {
 }
 
 struct WiFiBulkOfferPayload: Equatable, Sendable {
-    static let currentVersion: UInt8 = 1
+    /// A version 2 sender challenges every connection with a fresh nonce and
+    /// counts a transfer as sent only when the receiver confirms the payload
+    /// in `WiFiBulkAcceptPayload.receivedPayloadSHA256`.
+    static let currentVersion: UInt8 = 2
+    /// A version 1 sender accepts a proof that is the same on every
+    /// connection. Its offers still decode, so that a receiver can decline
+    /// them at once and the sender does not wait for its offer timeout.
+    static let legacyVersion: UInt8 = 1
     static let maxTransferIDBytes = 96
     static let maxServiceTokenBytes = 64
     static let transferKeyBytes = 32
@@ -240,7 +247,7 @@ struct WiFiBulkOfferPayload: Equatable, Sendable {
     ) {
         let idBytes = Data(transferID.utf8)
         let tokenBytes = Data(serviceToken.utf8)
-        guard version == Self.currentVersion,
+        guard version == Self.currentVersion || version == Self.legacyVersion,
               !idBytes.isEmpty, idBytes.count <= Self.maxTransferIDBytes,
               !tokenBytes.isEmpty, tokenBytes.count <= Self.maxServiceTokenBytes,
               payloadSize > 0, payloadSize <= Self.maxBulkPayloadBytes,
@@ -367,6 +374,10 @@ struct WiFiBulkAcceptPayload: Equatable, Sendable {
     let accepted: Bool
     let selectedTransportKind: WiFiBulkTransportKind?
     let declineReason: WiFiBulkDeclineReason?
+    /// SHA-256 of the payload that the receiver opened and verified. The
+    /// receiver sends it in a second accept after the stream ends. The sender
+    /// counts the transfer as sent only when it gets this digest.
+    let receivedPayloadSHA256: Data?
 
     private enum TLVType: UInt8 {
         case version = 0x01
@@ -374,6 +385,7 @@ struct WiFiBulkAcceptPayload: Equatable, Sendable {
         case accepted = 0x03
         case selectedTransportKind = 0x04
         case declineReason = 0x05
+        case receivedPayloadSHA256 = 0x06
     }
 
     init?(
@@ -381,11 +393,15 @@ struct WiFiBulkAcceptPayload: Equatable, Sendable {
         transferID: String,
         accepted: Bool,
         selectedTransportKind: WiFiBulkTransportKind? = nil,
-        declineReason: WiFiBulkDeclineReason? = nil
+        declineReason: WiFiBulkDeclineReason? = nil,
+        receivedPayloadSHA256: Data? = nil
     ) {
         let idBytes = Data(transferID.utf8)
         guard version == Self.currentVersion,
               !idBytes.isEmpty, idBytes.count <= WiFiBulkOfferPayload.maxTransferIDBytes else {
+            return nil
+        }
+        if let receivedPayloadSHA256, receivedPayloadSHA256.count != WiFiBulkOfferPayload.sha256Bytes {
             return nil
         }
         self.version = version
@@ -393,6 +409,7 @@ struct WiFiBulkAcceptPayload: Equatable, Sendable {
         self.accepted = accepted
         self.selectedTransportKind = selectedTransportKind
         self.declineReason = declineReason
+        self.receivedPayloadSHA256 = receivedPayloadSHA256
     }
 
     func encode() -> Data {
@@ -406,6 +423,9 @@ struct WiFiBulkAcceptPayload: Equatable, Sendable {
         if let declineReason {
             writer.append(TLVType.declineReason.rawValue, byte: declineReason.rawValue)
         }
+        if let receivedPayloadSHA256 {
+            writer.append(TLVType.receivedPayloadSHA256.rawValue, receivedPayloadSHA256)
+        }
         return writer.data
     }
 
@@ -418,6 +438,7 @@ struct WiFiBulkAcceptPayload: Equatable, Sendable {
         var accepted: Bool?
         var selectedKind: WiFiBulkTransportKind?
         var declineReason: WiFiBulkDeclineReason?
+        var receivedPayloadSHA256: Data?
 
         loop: while true {
             switch reader.next() {
@@ -448,6 +469,8 @@ struct WiFiBulkAcceptPayload: Equatable, Sendable {
                         return nil
                     }
                     declineReason = reason
+                case .receivedPayloadSHA256:
+                    receivedPayloadSHA256 = Data(value)
                 case nil:
                     continue
                 }
@@ -460,7 +483,8 @@ struct WiFiBulkAcceptPayload: Equatable, Sendable {
             transferID: transferID,
             accepted: accepted,
             selectedTransportKind: selectedKind,
-            declineReason: declineReason
+            declineReason: declineReason,
+            receivedPayloadSHA256: receivedPayloadSHA256
         )
     }
 }
@@ -489,16 +513,18 @@ enum WiFiBulkFrameCrypto {
     static let defaultChunkSize = 32 * 1024 // 32 KiB chunks over P2P Wi-Fi
     static let maxChunkCiphertextBytes = 128 * 1024
     static let receiverAuthTagBytes = 32
+    static let receiverChallengeBytes = 32
     private static let finalFlag: UInt8 = 0x01
     private static let noncePrefix: [UInt8] = [0x42, 0x57, 0x31, 0x00] // "BW1\0"
     private static let aadContext = Data("bitchat-wifi-bulk-v1".utf8)
-    private static let receiverAuthContext = Data("bitchat-wifi-bulk-auth-v1".utf8)
+    /// Version 1 receivers sent `HMAC(transferKey, "…-auth-v1" || …)` itself in
+    /// the clear. The context differs, so that value is never this key.
+    private static let receiverAuthContext = Data("bitchat-wifi-bulk-auth-v2".utf8)
 
-    /// Computes a 32-byte HMAC-SHA256 proof sent by the connecting receiver
-    /// before the sender consumes its single-use listener or streams bytes,
-    /// proving possession of the Noise-negotiated `transferKey` against LAN
-    /// connection-hijacking DoS.
-    static func receiverAuthProof(
+    /// Derives the key for the socket handshake from the Noise-negotiated
+    /// `transferKey`, bound to one transfer and its service token. The link
+    /// gets this key and never the transfer key.
+    static func receiverAuthKey(
         transferKey: Data,
         transferID: String,
         serviceToken: String
@@ -511,6 +537,20 @@ enum WiFiBulkFrameCrypto {
         message.append(0x00)
         message.append(Data(serviceToken.utf8))
         return Data(HMAC<SHA256>.authenticationCode(for: message, using: key))
+    }
+
+    /// A fresh random challenge. The sender writes one on every connection
+    /// that it accepts.
+    static func makeReceiverChallenge() -> Data {
+        SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+    }
+
+    /// Computes the receiver's 32-byte HMAC-SHA256 answer to the sender's
+    /// challenge. The sender requires it before it consumes its single-use
+    /// listener or streams bytes. The answer passes only where this challenge
+    /// was issued, so a copy of it does not open a second connection.
+    static func receiverAuthProof(authKey: Data, challenge: Data) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: challenge, using: SymmetricKey(data: authKey)))
     }
 
     /// Constant-time comparison for the 32-byte receiver authentication proof.

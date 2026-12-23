@@ -159,7 +159,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
 
     private let lock = NSLock()
     private var streamsByToken: [String: Data] = [:]
-    private var expectedAuthByToken: [String: Data] = [:]
+    private var authKeyByToken: [String: Data] = [:]
     private var senderCompletionByToken: [String: @Sendable (Result<Void, Error>) -> Void] = [:]
     private(set) var startedListenerTransferIDs: [String] = []
     private(set) var cancelledTransferIDs: [String] = []
@@ -182,7 +182,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     func startSenderListener(
         transferID: String,
         serviceToken: String,
-        expectedReceiverAuth: Data,
+        receiverAuthKey: Data,
         sealedStream: Data,
         onProgress: @escaping @Sendable (Double) -> Void,
         onTransferCompleted: @escaping @Sendable (Result<Void, Error>) -> Void
@@ -199,7 +199,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
         }
         lock.withLock {
             streamsByToken[serviceToken] = sealedStream
-            expectedAuthByToken[serviceToken] = expectedReceiverAuth
+            authKeyByToken[serviceToken] = receiverAuthKey
             senderCompletionByToken[serviceToken] = { result in
                 onProgress(1.0)
                 onTransferCompleted(result)
@@ -211,7 +211,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     func receiveFromPeer(
         transferID: String,
         serviceToken: String,
-        receiverAuth: Data,
+        receiverAuthKey: Data,
         maxEncryptedBytes: Int,
         onConnected: @escaping @Sendable () -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
@@ -233,14 +233,19 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
             throw WiFiBulkLinkError.cancelled
         }
         let outcome: Result<(Data, (@Sendable (Result<Void, Error>) -> Void)?), WiFiBulkLinkError> = lock.withLock {
-            guard let expected = expectedAuthByToken[serviceToken] else {
+            guard let senderAuthKey = authKeyByToken[serviceToken] else {
                 return .failure(.connectionFailed)
             }
-            guard WiFiBulkFrameCrypto.verifyReceiverAuthProof(receiverAuth, expected: expected) else {
+            // The sender challenges the connection; the receiver answers with its own key.
+            let challenge = WiFiBulkFrameCrypto.makeReceiverChallenge()
+            guard WiFiBulkFrameCrypto.verifyReceiverAuthProof(
+                WiFiBulkFrameCrypto.receiverAuthProof(authKey: receiverAuthKey, challenge: challenge),
+                expected: WiFiBulkFrameCrypto.receiverAuthProof(authKey: senderAuthKey, challenge: challenge)
+            ) else {
                 // Reject unauthenticated probes WITHOUT consuming the single-use listener!
                 return .failure(.authenticationFailed)
             }
-            expectedAuthByToken.removeValue(forKey: serviceToken)
+            authKeyByToken.removeValue(forKey: serviceToken)
             guard let stream = streamsByToken.removeValue(forKey: serviceToken) else {
                 return .failure(.connectionFailed)
             }
@@ -278,7 +283,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     func cancelAll() {
         lock.lock()
         streamsByToken.removeAll()
-        expectedAuthByToken.removeAll()
+        authKeyByToken.removeAll()
         senderCompletionByToken.removeAll()
         lock.unlock()
     }
@@ -1708,7 +1713,7 @@ struct WiFiBulkTransferServiceTests {
             _ = try await sharedBackend.receiveFromPeer(
                 transferID: "rogue-probe",
                 serviceToken: offer.serviceToken,
-                receiverAuth: Data(repeating: 0xEE, count: WiFiBulkFrameCrypto.receiverAuthTagBytes),
+                receiverAuthKey: Data(repeating: 0xEE, count: WiFiBulkFrameCrypto.receiverAuthTagBytes),
                 maxEncryptedBytes: 64_000,
                 onConnected: {},
                 onProgress: { _ in }

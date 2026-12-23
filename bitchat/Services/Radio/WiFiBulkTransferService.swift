@@ -15,6 +15,9 @@
 //   Bonjour `_bitchat-bulk._tcp` with `includePeerToPeer = true`, i.e., AWDL /
 //   local P2P Wi-Fi), encrypted per-chunk with `WiFiBulkFrameCrypto` and
 //   verified against SHA-256.
+// - The sender challenges every connection with a fresh nonce. It counts a
+//   transfer as sent only when the receiver confirms the verified payload
+//   digest inside Noise, because any device on the link can take the socket.
 // - Any decline, timeout (2.5s), or socket error transparently falls back to BLE
 //   encrypted fragmentation so transfers never stall.
 //
@@ -72,7 +75,7 @@ protocol WiFiBulkLinkBackend: AnyObject, Sendable {
     func startSenderListener(
         transferID: String,
         serviceToken: String,
-        expectedReceiverAuth: Data,
+        receiverAuthKey: Data,
         sealedStream: Data,
         onProgress: @escaping @Sendable (Double) -> Void,
         onTransferCompleted: @escaping @Sendable (Result<Void, Error>) -> Void
@@ -81,7 +84,7 @@ protocol WiFiBulkLinkBackend: AnyObject, Sendable {
     func receiveFromPeer(
         transferID: String,
         serviceToken: String,
-        receiverAuth: Data,
+        receiverAuthKey: Data,
         maxEncryptedBytes: Int,
         onConnected: @escaping @Sendable () -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
@@ -127,7 +130,7 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
     func startSenderListener(
         transferID: String,
         serviceToken: String,
-        expectedReceiverAuth: Data,
+        receiverAuthKey: Data,
         sealedStream: Data,
         onProgress: @escaping @Sendable (Double) -> Void,
         onTransferCompleted: @escaping @Sendable (Result<Void, Error>) -> Void
@@ -189,9 +192,10 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
                         return
                     }
 
-                    // Require the connecting peer to prove possession of the Noise-negotiated
-                    // `transferKey` via HMAC-SHA256 BEFORE consuming `acceptedGate` or
-                    // stopping Bonjour advertisement (defeats LAN connection-hijacking DoS).
+                    // Require the connecting peer to answer a fresh challenge with the key
+                    // negotiated inside Noise BEFORE consuming `acceptedGate` or stopping
+                    // Bonjour advertisement. A probe without the key cannot use up the
+                    // listener, and an answer copied from another connection does not pass.
                     let probeAuthFinished = OnceFlag()
                     self.queue.asyncAfter(deadline: .now() + Self.receiverAuthTimeoutSeconds) { [weak self] in
                         if probeAuthFinished.tryFire() {
@@ -207,10 +211,10 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
                         }
                         switch connState {
                         case .ready:
-                            connection.receive(
-                                minimumIncompleteLength: WiFiBulkFrameCrypto.receiverAuthTagBytes,
-                                maximumLength: WiFiBulkFrameCrypto.receiverAuthTagBytes
-                            ) { [weak self] authBytes, _, _, authError in
+                            Self.challengeReceiver(
+                                on: connection,
+                                receiverAuthKey: receiverAuthKey
+                            ) { [weak self] isAuthenticated in
                                 guard let self else {
                                     connection.cancel()
                                     return
@@ -220,12 +224,7 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
                                 }
                                 self.removeAuthProbe(connection, for: transferID)
 
-                                guard authError == nil,
-                                      let authBytes,
-                                      WiFiBulkFrameCrypto.verifyReceiverAuthProof(
-                                          authBytes,
-                                          expected: expectedReceiverAuth
-                                      ),
+                                guard isAuthenticated,
                                       acceptedGate.tryFire() else {
                                     // Unauthenticated probe or duplicate race: drop this socket
                                     // without consuming the listener or reporting completion.
@@ -299,7 +298,7 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
     func receiveFromPeer(
         transferID: String,
         serviceToken: String,
-        receiverAuth: Data,
+        receiverAuthKey: Data,
         maxEncryptedBytes: Int,
         onConnected: @escaping @Sendable () -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
@@ -389,16 +388,20 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
             connection.stateUpdateHandler = { [weak self] state in
                 switch state {
                 case .ready:
-                    // Send our 32-byte key-authenticated proof before confirming readiness or receiving ciphertext.
-                    connection.send(content: receiverAuth, completion: .contentProcessed { [weak self] sendError in
-                        if let sendError {
+                    // The sender speaks first. Answer its challenge with our 32-byte keyed
+                    // proof before confirming readiness or receiving ciphertext.
+                    Self.answerSenderChallenge(
+                        on: connection,
+                        receiverAuthKey: receiverAuthKey
+                    ) { [weak self] handshakeError in
+                        if let handshakeError {
                             self?.cancel(transferID: transferID)
-                            box.finish(.failure(sendError), continuation: continuation)
+                            box.finish(.failure(handshakeError), continuation: continuation)
                             return
                         }
                         onConnected()
                         receiveNext()
-                    })
+                    }
                 case .failed(let error):
                     self?.cancel(transferID: transferID)
                     box.finish(.failure(error), continuation: continuation)
@@ -446,6 +449,55 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
         listeners.forEach { $0.cancel() }
         conns.forEach { $0.cancel() }
         probes.forEach { $0.cancel() }
+    }
+
+    /// Sends a fresh challenge on `connection` and reports whether the far
+    /// side answered it with the keyed proof.
+    static func challengeReceiver(
+        on connection: NWConnection,
+        receiverAuthKey: Data,
+        completion: @escaping @Sendable (_ isAuthenticated: Bool) -> Void
+    ) {
+        let challenge = WiFiBulkFrameCrypto.makeReceiverChallenge()
+        let expectedProof = WiFiBulkFrameCrypto.receiverAuthProof(authKey: receiverAuthKey, challenge: challenge)
+        // A send that fails also fails the read below.
+        connection.send(content: challenge, completion: .contentProcessed { _ in })
+        connection.receive(
+            minimumIncompleteLength: WiFiBulkFrameCrypto.receiverAuthTagBytes,
+            maximumLength: WiFiBulkFrameCrypto.receiverAuthTagBytes
+        ) { proof, _, _, error in
+            guard error == nil, let proof else {
+                completion(false)
+                return
+            }
+            completion(WiFiBulkFrameCrypto.verifyReceiverAuthProof(proof, expected: expectedProof))
+        }
+    }
+
+    /// Reads the sender's challenge from `connection` and answers it with the
+    /// keyed proof.
+    static func answerSenderChallenge(
+        on connection: NWConnection,
+        receiverAuthKey: Data,
+        completion: @escaping @Sendable (_ error: Error?) -> Void
+    ) {
+        connection.receive(
+            minimumIncompleteLength: WiFiBulkFrameCrypto.receiverChallengeBytes,
+            maximumLength: WiFiBulkFrameCrypto.receiverChallengeBytes
+        ) { challenge, _, _, error in
+            if let error {
+                completion(error)
+                return
+            }
+            guard let challenge, challenge.count == WiFiBulkFrameCrypto.receiverChallengeBytes else {
+                completion(WiFiBulkLinkError.authenticationFailed)
+                return
+            }
+            let proof = WiFiBulkFrameCrypto.receiverAuthProof(authKey: receiverAuthKey, challenge: challenge)
+            connection.send(content: proof, completion: .contentProcessed { sendError in
+                completion(sendError)
+            })
+        }
     }
 
     private func registerAuthProbe(_ connection: NWConnection, for transferID: String) -> Bool {
@@ -577,6 +629,7 @@ final class WiFiBulkTransferService {
     private struct OutboundPendingTransfer {
         let peerID: PeerID
         var byteCount: Int
+        var payloadSHA256: Data?
         let startedAt: Date
         let transportKind: WiFiBulkTransportKind
         let onFallbackToBLE: @MainActor () -> Void
@@ -740,7 +793,7 @@ final class WiFiBulkTransferService {
 
         transferProgressManager.start(id: transferID, totalFragments: 1)
 
-        let expectedReceiverAuth = WiFiBulkFrameCrypto.receiverAuthProof(
+        let receiverAuthKey = WiFiBulkFrameCrypto.receiverAuthKey(
             transferKey: transferKey,
             transferID: transferID,
             serviceToken: serviceToken
@@ -789,6 +842,7 @@ final class WiFiBulkTransferService {
                 return
             }
             self.outboundTransfers[transferID]?.byteCount = prepared.encodedCount
+            self.outboundTransfers[transferID]?.payloadSHA256 = prepared.digest
             let encodedCount = prepared.encodedCount
             let digest = prepared.digest
             let sealedStream = prepared.sealedStream
@@ -796,12 +850,12 @@ final class WiFiBulkTransferService {
                 let port = try await self.backend.startSenderListener(
                     transferID: transferID,
                     serviceToken: serviceToken,
-                    expectedReceiverAuth: expectedReceiverAuth,
+                    receiverAuthKey: receiverAuthKey,
                     sealedStream: sealedStream,
                     onProgress: { _ in },
                     onTransferCompleted: { [weak self] result in
                         Task { @MainActor in
-                            self?.finishOutboundTransfer(transferID: transferID, result: result)
+                            self?.handleOutboundStreamResult(transferID: transferID, result: result)
                         }
                     }
                 )
@@ -882,6 +936,14 @@ final class WiFiBulkTransferService {
             return
         }
 
+        guard offer.version == WiFiBulkOfferPayload.currentVersion else {
+            // A version 1 sender streams to any socket that shows a proof which is
+            // the same on every connection, and counts that as sent. A decline
+            // makes it send over BLE now.
+            sendDecline(transferID: offer.transferID, reason: .transportUnavailable, to: shortPeer)
+            return
+        }
+
         guard Self.isValidServiceToken(offer.serviceToken) else {
             SecureLogger.warning("WiFiBulk: dropped offer with invalid service token from \(shortPeer.id.prefix(8))…", category: .security)
             sendDecline(transferID: offer.transferID, reason: .rejectedByPolicy, to: shortPeer)
@@ -906,7 +968,7 @@ final class WiFiBulkTransferService {
         // Allow framing overhead (+64 KiB + 16B tag per 32 KiB chunk).
         let maxEncrypted = Int(offer.payloadSize) + ((Int(offer.payloadSize) / WiFiBulkFrameCrypto.defaultChunkSize) + 2) * 64 + 4096
         let transferID = offer.transferID
-        let receiverAuth = WiFiBulkFrameCrypto.receiverAuthProof(
+        let receiverAuthKey = WiFiBulkFrameCrypto.receiverAuthKey(
             transferKey: offer.transferKey,
             transferID: transferID,
             serviceToken: offer.serviceToken
@@ -930,7 +992,7 @@ final class WiFiBulkTransferService {
                 let encryptedStream = try await self.backend.receiveFromPeer(
                     transferID: transferID,
                     serviceToken: offer.serviceToken,
-                    receiverAuth: receiverAuth,
+                    receiverAuthKey: receiverAuthKey,
                     maxEncryptedBytes: maxEncrypted,
                     onConnected: { [weak self] in
                         Task { @MainActor [weak self] in
@@ -990,6 +1052,12 @@ final class WiFiBulkTransferService {
                 )
                 self.completedBurstCount += 1
                 self.onReceivedPrivateFile?(opened.filePacket, shortPeer, transferID)
+                self.sendReceipt(
+                    transferID: transferID,
+                    payloadSHA256: offer.payloadSHA256,
+                    selectedKind: selectedKind,
+                    to: shortPeer
+                )
             } catch {
                 SecureLogger.debug("WiFiBulk: receive failed for \(transferID.prefix(8))…: \(error)", category: .ble)
                 guard !Task.isCancelled,
@@ -1040,6 +1108,19 @@ final class WiFiBulkTransferService {
             return
         }
 
+        if accept.accepted, let confirmedSHA256 = accept.receivedPayloadSHA256 {
+            // The peer opened and verified the payload. Only this counts as sent.
+            guard pending.startupTask == nil else { return }
+            guard confirmedSHA256 == pending.payloadSHA256 else {
+                SecureLogger.warning("WiFiBulk: peer confirmed a different payload for \(accept.transferID.prefix(8))…, falling back to BLE", category: .security)
+                failOutboundToBLE(transferID: accept.transferID)
+                return
+            }
+            backend.cancel(transferID: accept.transferID)
+            finishOutboundTransfer(transferID: accept.transferID, result: .success(()))
+            return
+        }
+
         if accept.accepted {
             guard pending.startupTask == nil, !pending.accepted else { return }
         }
@@ -1054,19 +1135,8 @@ final class WiFiBulkTransferService {
         }
 
         pending.accepted = true
-        // Arm the overall transfer deadline once the peer accepts.
-        let id = accept.transferID
-        let deadlineNs = UInt64(max(0.05, transferTimeoutSeconds) * 1_000_000_000)
-        pending.timeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: deadlineNs)
-            guard !Task.isCancelled, let self else { return }
-            if self.isPeerBlocked?(shortPeer) ?? false {
-                self.cancelOutboundBlockedTransfer(id)
-            } else {
-                self.failOutboundToBLE(transferID: id)
-            }
-        }
-        outboundTransfers[id] = pending
+        outboundTransfers[accept.transferID] = pending
+        armTransferDeadline(for: accept.transferID)
     }
 
     func cancelTransfer(_ transferID: String) {
@@ -1160,6 +1230,46 @@ final class WiFiBulkTransferService {
         outboundTransfers[transferID] = pending
     }
 
+    /// Arms the overall transfer deadline in place of the offer timeout, once
+    /// the peer accepts or its connection took the stream.
+    private func armTransferDeadline(for transferID: String) {
+        guard var pending = outboundTransfers[transferID] else { return }
+        let shortPeer = pending.peerID
+        let deadlineNs = UInt64(max(0.05, transferTimeoutSeconds) * 1_000_000_000)
+        pending.timeoutTask?.cancel()
+        pending.timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: deadlineNs)
+            guard !Task.isCancelled, let self else { return }
+            if self.isPeerBlocked?(shortPeer) ?? false {
+                self.cancelOutboundBlockedTransfer(transferID)
+            } else {
+                self.failOutboundToBLE(transferID: transferID)
+            }
+        }
+        outboundTransfers[transferID] = pending
+    }
+
+    /// The link handed the whole sealed stream to a socket, or failed. Success
+    /// shows only that some device took the bytes. The transfer stays pending
+    /// until the peer confirms the payload inside Noise; a decline or the
+    /// transfer deadline falls back to BLE.
+    private func handleOutboundStreamResult(transferID: String, result: Result<Void, Error>) {
+        guard let pending = outboundTransfers[transferID] else { return }
+        if case .failure = result {
+            finishOutboundTransfer(transferID: transferID, result: result)
+            return
+        }
+        guard !(isPeerBlocked?(pending.peerID) ?? false) else {
+            cancelOutboundBlockedTransfer(transferID)
+            return
+        }
+        // The peer's accept can still be on its way over BLE.
+        if !pending.accepted {
+            outboundTransfers[transferID]?.accepted = true
+            armTransferDeadline(for: transferID)
+        }
+    }
+
     private func finishOutboundTransfer(transferID: String, result: Result<Void, Error>) {
         guard let pending = outboundTransfers.removeValue(forKey: transferID) else { return }
         pending.startupTask?.cancel()
@@ -1247,6 +1357,22 @@ final class WiFiBulkTransferService {
         entry.didSendAccept = true
         inboundTransfers[transferID] = entry
         sendAcceptPayload?(accept.encode(), peerID)
+    }
+
+    /// Tells the sender inside Noise that the payload arrived and verified.
+    private func sendReceipt(
+        transferID: String,
+        payloadSHA256: Data,
+        selectedKind: WiFiBulkTransportKind,
+        to peerID: PeerID
+    ) {
+        guard let receipt = WiFiBulkAcceptPayload(
+            transferID: transferID,
+            accepted: true,
+            selectedTransportKind: selectedKind,
+            receivedPayloadSHA256: payloadSHA256
+        ) else { return }
+        sendAcceptPayload?(receipt.encode(), peerID)
     }
 
     private func sendDecline(transferID: String, reason: WiFiBulkDeclineReason, to peerID: PeerID) {
